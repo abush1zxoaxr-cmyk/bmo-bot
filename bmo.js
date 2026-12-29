@@ -28,8 +28,8 @@ const touchSession = (t, u) => u && activeSession.set(sessionKey(t, u), Date.now
 const clearSession = (t, u) => u && activeSession.delete(sessionKey(t, u));
 
 async function askGemini(threadId, userText, senderName) {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) return "ركّب GEMINI_API_KEY في Render عشان أسولف معك 😉";
+  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  if (!apiKey) return "ركّب GEMINI_API_KEY في Render عشان أسولف معك وأكمل أغاني 😉";
 
   const contents = [
     ...getHistory(threadId).map((m) => ({ role: m.role, parts: [{ text: m.text }] })),
@@ -51,7 +51,12 @@ async function askGemini(threadId, userText, senderName) {
     }
   );
 
-  if (!r.ok) return "صار عندي تشويش لحظة، عدّها لي.";
+  if (!r.ok) {
+    const errBody = await r.text();
+    console.error("GEMINI_FAIL:", r.status, errBody);
+    return `تشويش (${r.status})`;
+  }
+
   const data = await r.json();
   const reply = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("").trim() || "هلا، معك.";
   pushHistory(threadId, "user", `${senderName}: ${userText}`);
