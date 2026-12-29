@@ -5,8 +5,10 @@ app.use(express.json());
 
 const memory = new Map();
 const activeSession = new Map();
+const seenEvents = new Set();
 const MAX_HISTORY = 14;
 const SESSION_TTL_MS = 5 * 60 * 1000;
+const API_BASE = "https://api.anarchyapps.org/bot-api/v1";
 
 app.get("/", (req, res) => res.status(200).send("BMO is alive"));
 
@@ -28,6 +30,41 @@ const touchSession = (t, u) => u && activeSession.set(sessionKey(t, u), Date.now
 const clearSession = (t, u) => u && activeSession.delete(sessionKey(t, u));
 
 const SYSTEM_PROMPT = "أنت BMO، بوت دردشة سريع وخفيف دم. سولف بلهجة المستخدم، كمل الأغاني، وجاوب مباشرة وباختصار.";
+
+async function sendToAnarchy(threadId, content, replyMessageId, eventId) {
+  const token = (process.env.BOT_TOKEN || "").trim();
+  if (!token) {
+    console.error("SEND_SKIPPED: BOT_TOKEN missing");
+    return;
+  }
+
+  const cleanContent = String(content || "").trim().slice(0, 2000);
+  if (!cleanContent) return;
+
+  const body = { content: cleanContent };
+  if (replyMessageId) body.replyMessageId = String(replyMessageId);
+
+  const headers = {
+    "Content-Type": "application/json",
+    Authorization: `Bot ${token}`,
+  };
+  if (eventId) {
+    headers["Idempotency-Key"] = String(eventId).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
+  }
+
+  const r = await fetch(`${API_BASE}/threads/${encodeURIComponent(threadId)}/messages`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  });
+
+  const text = await r.text();
+  if (!r.ok) {
+    console.error("ANARCHY_SEND_FAIL:", r.status, text);
+    return;
+  }
+  console.log("ANARCHY_SEND_OK:", r.status, text.slice(0, 300));
+}
 
 async function askOpenRouter(threadId, userText, senderName) {
   const apiKey = (process.env.OPENROUTER_API_KEY || "").trim();
@@ -60,8 +97,7 @@ async function askOpenRouter(threadId, userText, senderName) {
   });
 
   if (!r.ok) {
-    const errBody = await r.text();
-    console.error("OPENROUTER_FAIL:", r.status, errBody);
+    console.error("OPENROUTER_FAIL:", r.status, await r.text());
     return null;
   }
 
@@ -101,8 +137,7 @@ async function askGroq(threadId, userText, senderName) {
   });
 
   if (!r.ok) {
-    const errBody = await r.text();
-    console.error("GROQ_FAIL:", r.status, errBody);
+    console.error("GROQ_FAIL:", r.status, await r.text());
     return null;
   }
 
@@ -164,24 +199,45 @@ app.post("/webhook", async (req, res) => {
   const p = req.body || {};
   console.log("WEBHOOK_HIT:", JSON.stringify(p).slice(0, 500));
 
+  const eventId = p?.eventId ? String(p.eventId) : "";
+  if (eventId) {
+    if (seenEvents.has(eventId)) return res.status(200).json({ ok: true, dedup: true });
+    seenEvents.add(eventId);
+    if (seenEvents.size > 2000) seenEvents.clear();
+  }
+
+  if (p?.type !== "message") return res.status(200).json({ ok: true, ignored: p?.type || "unknown" });
+
   const text = (p?.message?.content || p?.message?.text || p?.text || p?.content || "").trim();
-  const threadId = String(p?.threadId || p?.chat_id || p?.message?.chat_id || p?.room_id || p?.channel_id || "default");
+  const threadId = String(p?.threadId || p?.chat_id || p?.message?.chat_id || p?.room_id || p?.channel_id || "");
+  const messageId = p?.message?.messageId ? String(p.message.messageId) : "";
   const senderUid = String(p?.author?.uid || p?.sender?.uid || "");
   const senderName = p?.author?.nickname || p?.sender?.nickname || "صديق";
   const botUid = String(process.env.BOT_UID || "");
   const isBot = Boolean(p?.sender?.is_bot || p?.from_bot || p?.author?.bot || (botUid && senderUid === botUid));
 
-  if (!text || isBot) return res.status(200).json({ ok: true, skipped: "empty_or_bot" });
-  if (/^(اسكت|خلاص بيمو|باي بيمو|stop bmo)$/i.test(text)) return clearSession(threadId, senderUid), res.status(200).json({ ok: true });
+  if (!text || !threadId || isBot) return res.status(200).json({ ok: true, skipped: "empty_or_bot" });
+  if (/^(اسكت|خلاص بيمو|باي بيمو|stop bmo)$/i.test(text)) {
+    clearSession(threadId, senderUid);
+    return res.status(200).json({ ok: true });
+  }
 
   if (!/(^|\s)(بيمو|bmo)(\s|$|[!?.،*])/i.test(text) && !hasSession(threadId, senderUid)) {
     return res.status(200).json({ ok: true, skipped: "no_trigger" });
   }
 
-  touchSession(threadId, senderUid);
-  const cleanText = text.replace(/^[*!?.]?(بيمو|bmo)\b[:،,\s-]*/i, "").trim() || text;
-  const reply = await askReply(threadId, cleanText, senderName);
-  return res.status(200).json({ ok: true, reply });
+  // رد 200 بسرعة ثم أرسل الرد عبر Bot API
+  res.status(200).json({ ok: true });
+
+  try {
+    touchSession(threadId, senderUid);
+    const cleanText = text.replace(/^[*!?.]?(بيمو|bmo)\b[:،,\s-]*/i, "").trim() || text;
+    const reply = await askReply(threadId, cleanText, senderName);
+    console.log("BOT_REPLY:", reply);
+    await sendToAnarchy(threadId, reply, messageId, eventId);
+  } catch (err) {
+    console.error("WEBHOOK_PROCESS_ERR:", err);
+  }
 });
 
 const port = process.env.PORT || 3000;
