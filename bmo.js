@@ -31,10 +31,19 @@ async function askGemini(threadId, userText, senderName) {
   const apiKey = (process.env.GEMINI_API_KEY || "").trim();
   if (!apiKey) return "ركّب GEMINI_API_KEY في Render عشان أسولف معك وأكمل أغاني 😉";
 
-  const contents = [
-    ...getHistory(threadId).map((m) => ({ role: m.role, parts: [{ text: m.text }] })),
-    { role: "user", parts: [{ text: `${senderName}: ${userText}` }] },
-  ];
+  const safeHist = getHistory(threadId)
+    .filter((m) => m && typeof m.text === "string" && m.text.trim())
+    .map((m) => ({
+      role: m.role === "model" ? "model" : "user",
+      parts: [{ text: m.text.trim() }],
+    }));
+
+  const currentMsg = {
+    role: "user",
+    parts: [{ text: `${senderName}: ${userText}`.trim() }],
+  };
+
+  const contents = [...safeHist, currentMsg];
 
   const r = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
@@ -43,7 +52,11 @@ async function askGemini(threadId, userText, senderName) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         systemInstruction: {
-          parts: [{ text: "أنت BMO، بوت دردشة سريع وخفيف دم. سولف بلهجة المستخدم، كمل الأغاني، وجاوب مباشرة وباختصار." }],
+          parts: [
+            {
+              text: "أنت BMO، بوت دردشة سريع وخفيف دم. سولف بلهجة المستخدم، كمل الأغاني، وجاوب مباشرة وباختصار.",
+            },
+          ],
         },
         contents,
         generationConfig: { temperature: 0.95, maxOutputTokens: 320 },
@@ -58,8 +71,13 @@ async function askGemini(threadId, userText, senderName) {
   }
 
   const data = await r.json();
-  const reply = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("").trim() || "هلا، معك.";
-  pushHistory(threadId, "user", `${senderName}: ${userText}`);
+  const reply =
+    data?.candidates?.[0]?.content?.parts
+      ?.map((p) => p.text || "")
+      .join("")
+      .trim() || "هلا، معك.";
+
+  pushHistory(threadId, "user", currentMsg.parts[0].text);
   pushHistory(threadId, "model", reply);
   return reply;
 }
@@ -82,17 +100,4 @@ app.post("/webhook", async (req, res) => {
 
   touchSession(threadId, senderUid);
   const cleanText = text.replace(/^[*!?.]?(بيمو|bmo)\b[:،,\s-]*/i, "").trim() || text;
-  const reply = await askGemini(threadId, cleanText, senderName);
-
-  const baseApi = (process.env.BOT_SEND_URL || "https://api.anarchyapps.org/bot-api/v1").replace(/\/+$/, "").replace(/\/threads\/.*$/, "");
-  if (process.env.BOT_TOKEN) {
-    await fetch(`${baseApi}/threads/${encodeURIComponent(threadId)}/messages`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bot ${process.env.BOT_TOKEN}` },
-      body: JSON.stringify({ content: reply }),
-    }).catch((e) => console.error("BOT_SEND_ERROR:", e));
-  }
-  return res.status(200).json({ ok: true });
-});
-
-app.listen(process.env.PORT || 3000, () => console.log("BMO listening"));
+  const reply = await askGemini(threadId,
