@@ -26,16 +26,18 @@ app.post("/webhook", async (req, res) => {
     payload?.room_id ||
     payload?.channel_id;
 
-  const botId = payload?.botId || "01a2c190-01e0-7476-8415-78ddd8c52d51";
+  const senderUid = payload?.author?.uid;
+  const botUid = process.env.BOT_UID;
 
   const isBot = Boolean(
     payload?.sender?.is_bot ||
     payload?.from_bot ||
     payload?.author?.bot ||
-    payload?.sender?.is_bot_account
+    payload?.sender?.is_bot_account ||
+    (botUid && senderUid === botUid)
   );
 
-  if (!text || isBot) {
+  if (!text || isBot || !threadId) {
     return res.status(200).json({ ok: true });
   }
 
@@ -45,18 +47,21 @@ app.post("/webhook", async (req, res) => {
   }
 
   const reply = "هلا، سمعتك تنادي BMO 👋";
+  const baseApi = (process.env.BOT_SEND_URL || "https://api.anarchyapps.org/bot-api/v1")
+    .replace(/\/+$/, "")
+    .replace(/\/threads\/.*$/, "");
 
-  if (process.env.BOT_SEND_URL && process.env.BOT_TOKEN && threadId) {
+  const sendUrl = `${baseApi}/threads/${encodeURIComponent(threadId)}/messages`;
+
+  if (process.env.BOT_TOKEN) {
     try {
-      const response = await fetch(process.env.BOT_SEND_URL, {
+      const response = await fetch(sendUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "Authorization": `Bearer ${process.env.BOT_TOKEN}`,
+          "Authorization": `Bot ${process.env.BOT_TOKEN}`,
         },
         body: JSON.stringify({
-          botId,
-          threadId,
           content: reply,
         }),
       });
