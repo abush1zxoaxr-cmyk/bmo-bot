@@ -12,17 +12,21 @@ app.post("/webhook", async (req, res) => {
   console.log("WEBHOOK_PAYLOAD:", JSON.stringify(payload));
 
   const text = (
+    payload?.message?.content ||
     payload?.message?.text ||
     payload?.text ||
     payload?.content ||
     ""
   ).trim();
 
-  const chatId =
+  const threadId =
+    payload?.threadId ||
     payload?.chat_id ||
     payload?.message?.chat_id ||
     payload?.room_id ||
     payload?.channel_id;
+
+  const botId = payload?.botId || "01a2c190-01e0-7476-8415-78ddd8c52d51";
 
   const isBot = Boolean(
     payload?.sender?.is_bot ||
@@ -42,22 +46,24 @@ app.post("/webhook", async (req, res) => {
 
   const reply = "هلا، سمعتك تنادي BMO 👋";
 
-  if (process.env.BOT_SEND_URL && process.env.BOT_TOKEN && chatId) {
+  if (process.env.BOT_SEND_URL && process.env.BOT_TOKEN && threadId) {
     try {
-      await fetch(process.env.BOT_SEND_URL, {
+      const response = await fetch(process.env.BOT_SEND_URL, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "Authorization": `Bearer ${process.env.BOT_TOKEN}`,
         },
         body: JSON.stringify({
-          bot_id: "01a2c190",
-          chat_id: chatId,
-          text: reply,
+          botId,
+          threadId,
+          content: reply,
         }),
       });
+      const respText = await response.text();
+      console.log("BOT_SEND_RESPONSE:", response.status, respText);
     } catch (e) {
-      console.error(e);
+      console.error("BOT_SEND_ERROR:", e);
     }
   }
 
