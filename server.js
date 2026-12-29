@@ -3,77 +3,87 @@ import express from "express";
 const app = express();
 app.use(express.json());
 
+const memory = new Map();
+const activeSession = new Map();
+const MAX_HISTORY = 14;
+const SESSION_TTL_MS = 5 * 60 * 1000;
+
 app.get("/", (req, res) => {
   res.status(200).send("BMO is alive");
 });
 
-app.post("/webhook", async (req, res) => {
-  const payload = req.body || {};
-  console.log("WEBHOOK_PAYLOAD:", JSON.stringify(payload));
+function getHistory(threadId) {
+  if (!memory.has(threadId)) memory.set(threadId, []);
+  return memory.get(threadId);
+}
 
-  const text = (
-    payload?.message?.content ||
-    payload?.message?.text ||
-    payload?.text ||
-    payload?.content ||
-    ""
-  ).trim();
+function pushHistory(threadId, role, text) {
+  const hist = getHistory(threadId);
+  hist.push({ role, text });
+  if (hist.length > MAX_HISTORY) hist.splice(0, hist.length - MAX_HISTORY);
+}
 
-  const threadId =
-    payload?.threadId ||
-    payload?.chat_id ||
-    payload?.message?.chat_id ||
-    payload?.room_id ||
-    payload?.channel_id;
-
-  const senderUid = payload?.author?.uid;
-  const botUid = process.env.BOT_UID;
-
-  const isBot = Boolean(
-    payload?.sender?.is_bot ||
-    payload?.from_bot ||
-    payload?.author?.bot ||
-    payload?.sender?.is_bot_account ||
-    (botUid && senderUid === botUid)
-  );
-
-  if (!text || isBot || !threadId) {
-    return res.status(200).json({ ok: true });
+function hasActiveSession(threadId, senderUid) {
+  if (!senderUid) return false;
+  const key = `${threadId}:${senderUid}`;
+  const until = activeSession.get(key) || 0;
+  if (Date.now() > until) {
+    activeSession.delete(key);
+    return false;
   }
+  return true;
+}
 
-  const triggersBmo = /(^|\s)(بيمو|bmo)(\s|$|[!?.،])/i.test(text);
-  if (!triggersBmo) {
-    return res.status(200).json({ ok: true });
-  }
+function touchSession(threadId, senderUid) {
+  if (!senderUid) return;
+  activeSession.set(`${threadId}:${senderUid}`, Date.now() + SESSION_TTL_MS);
+}
 
-  const reply = "هلا، سمعتك تنادي BMO 👋";
-  const baseApi = (process.env.BOT_SEND_URL || "https://api.anarchyapps.org/bot-api/v1")
-    .replace(/\/+$/, "")
-    .replace(/\/threads\/.*$/, "");
+function clearSession(threadId, senderUid) {
+  if (!senderUid) return;
+  activeSession.delete(`${threadId}:${senderUid}`);
+}
 
-  const sendUrl = `${baseApi}/threads/${encodeURIComponent(threadId)}/messages`;
+async function askGemini(threadId, userText, senderName) {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) return "ركّب GEMINI_API_KEY في Render عشان أسولف معك وأكمل أغاني 😉";
 
-  if (process.env.BOT_TOKEN) {
-    try {
-      const response = await fetch(sendUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bot ${process.env.BOT_TOKEN}`,
+  const hist = getHistory(threadId);
+  const contents = [
+    ...hist.map((m) => ({
+      role: m.role === "user" ? "user" : "model",
+      parts: [{ text: m.text }],
+    })),
+    {
+      role: "user",
+      parts: [{ text: `${senderName}: ${userText}` }],
+    },
+  ];
+
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        systemInstruction: {
+          parts: [
+            {
+              text: [
+                "أنت BMO، بوت دردشة حيّ وسريع البديهة في غرفة صوتية/نصية.",
+                "سولف بطبيعية وخفة دم وبنفس لهجة اللي يكلمك (خليجي/عربي).",
+                "إذا سألك عن أغنية أو كتب شطر: كمّل الأغنية وغنّ بأسلوب لطيف ومرتب.",
+                "إذا سألك أي سؤال (عام، فلسفي، مزح، رأي): جاوب مباشرة وبدون مقدمات مملة أو قوالب جاهزة.",
+                "خلّ ردودك قصيرة إلى متوسطة ومناسبة للشات، وتجنب الاعتذارات الطويلة.",
+              ].join("\n"),
+            },
+          ],
         },
-        body: JSON.stringify({
-          content: reply,
-        }),
-      });
-      const respText = await response.text();
-      console.log("BOT_SEND_RESPONSE:", response.status, respText);
-    } catch (e) {
-      console.error("BOT_SEND_ERROR:", e);
+        contents,
+        generationConfig: {
+          temperature: 0.95,
+          maxOutputTokens: 320,
+        },
+      }),
     }
-  }
-
-  return res.status(200).json({ ok: true });
-});
-
-const port = process.env.PORT || 3000;
-app.listen(port, () => console.log("Listening on", port));
+  );
