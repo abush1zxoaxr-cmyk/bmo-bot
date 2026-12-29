@@ -27,59 +27,100 @@ const hasSession = (t, u) => {
 const touchSession = (t, u) => u && activeSession.set(sessionKey(t, u), Date.now() + SESSION_TTL_MS);
 const clearSession = (t, u) => u && activeSession.delete(sessionKey(t, u));
 
-async function askGemini(threadId, userText, senderName) {
-  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
-  if (!apiKey) return "ركّب GEMINI_API_KEY في Render عشان أسولف معك وأكمل أغاني 😉";
+const SYSTEM_PROMPT = "أنت BMO، بوت دردشة سريع وخفيف دم. سولف بلهجة المستخدم، كمل الأغاني، وجاوب مباشرة وباختصار.";
 
-  const safeHist = getHistory(threadId)
+async function askGroq(threadId, userText, senderName) {
+  const groqKey = (process.env.GROQ_API_KEY || "").trim();
+  if (!groqKey) return null;
+
+  const hist = getHistory(threadId)
     .filter((m) => m && typeof m.text === "string" && m.text.trim())
     .map((m) => ({
-      role: m.role === "model" ? "model" : "user",
-      parts: [{ text: m.text.trim() }],
+      role: m.role === "model" ? "assistant" : "user",
+      content: m.text.trim(),
     }));
 
-  const currentMsg = {
-    role: "user",
-    parts: [{ text: `${senderName}: ${userText}`.trim() }],
-  };
+  const userLine = `${senderName}: ${userText}`.trim();
+  const messages = [{ role: "system", content: SYSTEM_PROMPT }, ...hist, { role: "user", content: userLine }];
 
-  const contents = [...safeHist, currentMsg];
-
-  const r = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        systemInstruction: {
-          parts: [
-            {
-              text: "أنت BMO، بوت دردشة سريع وخفيف دم. سولف بلهجة المستخدم، كمل الأغاني، وجاوب مباشرة وباختصار.",
-            },
-          ],
-        },
-        contents,
-        generationConfig: { temperature: 0.95, maxOutputTokens: 320 },
-      }),
-    }
-  );
+  const r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${groqKey}`,
+    },
+    body: JSON.stringify({
+      model: "llama-3.3-70b-versatile",
+      messages,
+      temperature: 0.95,
+      max_tokens: 320,
+    }),
+  });
 
   if (!r.ok) {
     const errBody = await r.text();
-    console.error("GEMINI_FAIL:", r.status, errBody);
-    return `تشويش (${r.status})`;
+    console.error("GROQ_FAIL:", r.status, errBody);
+    return null;
   }
 
   const data = await r.json();
-  const reply =
-    data?.candidates?.[0]?.content?.parts
-      ?.map((p) => p.text || "")
-      .join("")
-      .trim() || "هلا، معك.";
-
-  pushHistory(threadId, "user", currentMsg.parts[0].text);
+  const reply = data?.choices?.[0]?.message?.content?.trim() || "هلا، معك.";
+  pushHistory(threadId, "user", userLine);
   pushHistory(threadId, "model", reply);
   return reply;
+}
+
+async function askGemini(threadId, userText, senderName) {
+  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+
+  if (apiKey && apiKey.startsWith("AIza")) {
+    const safeHist = getHistory(threadId)
+      .filter((m) => m && typeof m.text === "string" && m.text.trim())
+      .map((m) => ({
+        role: m.role === "model" ? "model" : "user",
+        parts: [{ text: m.text.trim() }],
+      }));
+
+    const currentMsg = {
+      role: "user",
+      parts: [{ text: `${senderName}: ${userText}`.trim() }],
+    };
+
+    const r = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+          contents: [...safeHist, currentMsg],
+          generationConfig: { temperature: 0.95, maxOutputTokens: 320 },
+        }),
+      }
+    );
+
+    if (r.ok) {
+      const data = await r.json();
+      const reply =
+        data?.candidates?.[0]?.content?.parts
+          ?.map((p) => p.text || "")
+          .join("")
+          .trim() || "هلا، معك.";
+
+      pushHistory(threadId, "user", currentMsg.parts[0].text);
+      pushHistory(threadId, "model", reply);
+      return reply;
+    }
+
+    const errBody = await r.text();
+    console.error("GEMINI_FAIL:", r.status, errBody);
+  }
+
+  const groqReply = await askGroq(threadId, userText, senderName);
+  if (groqReply) return groqReply;
+
+  if (!apiKey) return "ركّب GEMINI_API_KEY أو GROQ_API_KEY في Render عشان أسولف معك 😉";
+  return "مفتاح Gemini الحالي غير صالح (لا يبدأ بـ AIza). أضف GROQ_API_KEY في Render كبديل سريع.";
 }
 
 app.post("/webhook", async (req, res) => {
@@ -100,4 +141,9 @@ app.post("/webhook", async (req, res) => {
 
   touchSession(threadId, senderUid);
   const cleanText = text.replace(/^[*!?.]?(بيمو|bmo)\b[:،,\s-]*/i, "").trim() || text;
-  const reply = await askGemini(threadId,
+  const reply = await askGemini(threadId, cleanText, senderName);
+  return res.status(200).json({ ok: true, reply });
+});
+
+const port = process.env.PORT || 3000;
+app.listen(port, () => console.log(`BMO listening on ${port}`));
