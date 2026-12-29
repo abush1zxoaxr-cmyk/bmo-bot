@@ -1,0 +1,44 @@
+import express from "express";
+
+const app = express();
+app.use(express.json());
+
+app.get("/", (req, res) => {
+  res.status(200).send("BMO is alive");
+});
+
+app.post("/webhook", async (req, res) => {
+  const payload = req.body || {};
+  const text = payload?.message?.text || payload?.text || "";
+  const chatId = payload?.chat_id || payload?.room_id || payload?.message?.chat_id;
+
+  if (!text) {
+    return res.status(200).json({ ok: true });
+  }
+
+  const reply = `سمعتك تقول: ${text}`;
+
+  if (process.env.BOT_SEND_URL && process.env.BOT_TOKEN && chatId) {
+    try {
+      await fetch(process.env.BOT_SEND_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${process.env.BOT_TOKEN}`,
+        },
+        body: JSON.stringify({
+          bot_id: "01a2c190",
+          chat_id: chatId,
+          text: reply,
+        }),
+      });
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  return res.status(200).json({ ok: true });
+});
+
+const port = process.env.PORT || 3000;
+app.listen(port, () => console.log("Listening on", port));
