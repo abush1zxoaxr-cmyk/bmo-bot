@@ -9,14 +9,38 @@ app.get("/", (req, res) => {
 
 app.post("/webhook", async (req, res) => {
   const payload = req.body || {};
-  const text = payload?.message?.text || payload?.text || "";
-  const chatId = payload?.chat_id || payload?.room_id || payload?.message?.chat_id;
+  console.log("WEBHOOK_PAYLOAD:", JSON.stringify(payload));
 
-  if (!text) {
+  const text = (
+    payload?.message?.text ||
+    payload?.text ||
+    payload?.content ||
+    ""
+  ).trim();
+
+  const chatId =
+    payload?.chat_id ||
+    payload?.message?.chat_id ||
+    payload?.room_id ||
+    payload?.channel_id;
+
+  const isBot = Boolean(
+    payload?.sender?.is_bot ||
+    payload?.from_bot ||
+    payload?.author?.bot ||
+    payload?.sender?.is_bot_account
+  );
+
+  if (!text || isBot) {
     return res.status(200).json({ ok: true });
   }
 
-  const reply = `سمعتك تقول: ${text}`;
+  const triggersBmo = /(^|\s)(بيمو|bmo)(\s|$|[!?.،])/i.test(text);
+  if (!triggersBmo) {
+    return res.status(200).json({ ok: true });
+  }
+
+  const reply = "هلا، سمعتك تنادي BMO 👋";
 
   if (process.env.BOT_SEND_URL && process.env.BOT_TOKEN && chatId) {
     try {
