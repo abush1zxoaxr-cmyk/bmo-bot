@@ -29,7 +29,17 @@ const hasSession = (t, u) => {
 const touchSession = (t, u) => u && activeSession.set(sessionKey(t, u), Date.now() + SESSION_TTL_MS);
 const clearSession = (t, u) => u && activeSession.delete(sessionKey(t, u));
 
-const SYSTEM_PROMPT = "أنت BMO، بوت دردشة سريع وخفيف دم. سولف بلهجة المستخدم، كمل الأغاني، وجاوب مباشرة وباختصار.";
+const SYSTEM_PROMPT =
+  "أنت BMO، بوت دردشة سريع وخفيف دم. سولف بلهجة المستخدم (خليجي/عربي واضح)، كمل الأغاني، وجاوب مباشرة وباختصار. لا تستخدم حروف سريالية أو يونانية عشوائية أو رموز مشوّهة.";
+
+function cleanOutputText(text) {
+  let out = String(text || "").trim();
+  if (!out) return "";
+  // إزالة الأحرف السريالية واليونانية المختلطة الشائعة في بعض الموديلات المجانية
+  out = out.replace(/[\u0400-\u052F\u1C80-\u1C8F\u2DE0-\u2DFF\uA640-\uA69F\u0370-\u03FF\u1F00-\u1FFF]/g, "");
+  out = out.replace(/\s{2,}/g, " ").trim();
+  return out.slice(0, 2000);
+}
 
 async function sendToAnarchy(threadId, content, replyMessageId, eventId) {
   const token = (process.env.BOT_TOKEN || "").trim();
@@ -38,8 +48,11 @@ async function sendToAnarchy(threadId, content, replyMessageId, eventId) {
     return;
   }
 
-  const cleanContent = String(content || "").trim().slice(0, 2000);
-  if (!cleanContent) return;
+  const cleanContent = cleanOutputText(content);
+  if (!cleanContent) {
+    console.warn("SEND_SKIPPED: empty reply after cleaning");
+    return;
+  }
 
   const body = { content: cleanContent };
   if (replyMessageId) body.replyMessageId = String(replyMessageId);
@@ -97,12 +110,18 @@ async function askOpenRouter(threadId, userText, senderName) {
   });
 
   if (!r.ok) {
-    console.error("OPENROUTER_FAIL:", r.status, await r.text());
+    console.error("OPENROUTER_FAIL:", r.status, (await r.text()).slice(0, 300));
     return null;
   }
 
   const data = await r.json();
-  const reply = data?.choices?.[0]?.message?.content?.trim() || "هلا، معك.";
+  const raw = data?.choices?.[0]?.message?.content?.trim() || "";
+  const reply = cleanOutputText(raw);
+  if (!reply) {
+    console.warn("OPENROUTER_EMPTY:", JSON.stringify(data).slice(0, 200));
+    return null;
+  }
+  console.log("OPENROUTER_OK:", data?.model || "unknown");
   pushHistory(threadId, "user", userLine);
   pushHistory(threadId, "model", reply);
   return reply;
@@ -129,116 +148,31 @@ async function askGroq(threadId, userText, senderName) {
       Authorization: `Bearer ${groqKey}`,
     },
     body: JSON.stringify({
-      model: "llama-3.3-70b-versatile",
+      model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
       messages,
-      temperature: 0.95,
+      temperature: 0.9,
       max_tokens: 320,
     }),
   });
 
   if (!r.ok) {
-    console.error("GROQ_FAIL:", r.status, await r.text());
+    console.error("GROQ_FAIL:", r.status, (await r.text()).slice(0, 300));
     return null;
   }
 
   const data = await r.json();
-  const reply = data?.choices?.[0]?.message?.content?.trim() || "هلا، معك.";
+  const raw = data?.choices?.[0]?.message?.content?.trim() || "";
+  const reply = cleanOutputText(raw);
+  if (!reply) return null;
+  console.log("GROQ_OK");
   pushHistory(threadId, "user", userLine);
   pushHistory(threadId, "model", reply);
   return reply;
 }
 
-async function askReply(threadId, userText, senderName) {
-  const orReply = await askOpenRouter(threadId, userText, senderName);
-  if (orReply) return orReply;
-
-  const groqReply = await askGroq(threadId, userText, senderName);
-  if (groqReply) return groqReply;
-
+async function askGemini(threadId, userText, senderName) {
   const apiKey = (process.env.GEMINI_API_KEY || "").trim();
-  if (apiKey && apiKey.startsWith("AIza")) {
-    const safeHist = getHistory(threadId)
-      .filter((m) => m && typeof m.text === "string" && m.text.trim())
-      .map((m) => ({
-        role: m.role === "model" ? "model" : "user",
-        parts: [{ text: m.text.trim() }],
-      }));
+  if (!apiKey || !apiKey.startsWith("AIza")) return null;
 
-    const currentMsg = { role: "user", parts: [{ text: `${senderName}: ${userText}`.trim() }] };
-    const r = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-          contents: [...safeHist, currentMsg],
-          generationConfig: { temperature: 0.95, maxOutputTokens: 320 },
-        }),
-      }
-    );
-
-    if (r.ok) {
-      const data = await r.json();
-      const reply =
-        data?.candidates?.[0]?.content?.parts
-          ?.map((p) => p.text || "")
-          .join("")
-          .trim() || "هلا، معك.";
-      pushHistory(threadId, "user", currentMsg.parts[0].text);
-      pushHistory(threadId, "model", reply);
-      return reply;
-    }
-    console.error("GEMINI_FAIL:", r.status, await r.text());
-  }
-
-  return "ركّب OPENROUTER_API_KEY في Render عشان أرد 😉";
-}
-
-app.post("/webhook", async (req, res) => {
-  const p = req.body || {};
-  console.log("WEBHOOK_HIT:", JSON.stringify(p).slice(0, 500));
-
-  const eventId = p?.eventId ? String(p.eventId) : "";
-  if (eventId) {
-    if (seenEvents.has(eventId)) return res.status(200).json({ ok: true, dedup: true });
-    seenEvents.add(eventId);
-    if (seenEvents.size > 2000) seenEvents.clear();
-  }
-
-  if (p?.type !== "message") return res.status(200).json({ ok: true, ignored: p?.type || "unknown" });
-
-  const text = (p?.message?.content || p?.message?.text || p?.text || p?.content || "").trim();
-  const threadId = String(p?.threadId || p?.chat_id || p?.message?.chat_id || p?.room_id || p?.channel_id || "");
-  const messageId = p?.message?.messageId ? String(p.message.messageId) : "";
-  const senderUid = String(p?.author?.uid || p?.sender?.uid || "");
-  const senderName = p?.author?.nickname || p?.sender?.nickname || "صديق";
-  const botUid = String(process.env.BOT_UID || "");
-  const isBot = Boolean(p?.sender?.is_bot || p?.from_bot || p?.author?.bot || (botUid && senderUid === botUid));
-
-  if (!text || !threadId || isBot) return res.status(200).json({ ok: true, skipped: "empty_or_bot" });
-  if (/^(اسكت|خلاص بيمو|باي بيمو|stop bmo)$/i.test(text)) {
-    clearSession(threadId, senderUid);
-    return res.status(200).json({ ok: true });
-  }
-
-  if (!/(^|\s)(بيمو|bmo)(\s|$|[!?.،*])/i.test(text) && !hasSession(threadId, senderUid)) {
-    return res.status(200).json({ ok: true, skipped: "no_trigger" });
-  }
-
-  // رد 200 بسرعة ثم أرسل الرد عبر Bot API
-  res.status(200).json({ ok: true });
-
-  try {
-    touchSession(threadId, senderUid);
-    const cleanText = text.replace(/^[*!?.]?(بيمو|bmo)\b[:،,\s-]*/i, "").trim() || text;
-    const reply = await askReply(threadId, cleanText, senderName);
-    console.log("BOT_REPLY:", reply);
-    await sendToAnarchy(threadId, reply, messageId, eventId);
-  } catch (err) {
-    console.error("WEBHOOK_PROCESS_ERR:", err);
-  }
-});
-
-const port = process.env.PORT || 3000;
-app.listen(port, () => console.log(`BMO listening on ${port}`));
+  const safeHist = getHistory(threadId)
+    .filter
